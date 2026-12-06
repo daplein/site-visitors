@@ -1,7 +1,18 @@
 import { env } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import worker, { type Counts } from "../src/index";
-import { deviceType, isBot, isDayPage, lastMonths, MAX_VISITORS_PER_IP, normalizePage, sectionOf } from "../src/lib";
+import {
+  botKind,
+  deviceType,
+  isBot,
+  isDayPage,
+  lastMonths,
+  MAX_VISITORS_PER_IP,
+  normalizePage,
+  sectionOf,
+  siteOf,
+  sourceOf,
+} from "../src/lib";
 
 const SITE = "https://daplein.github.io";
 const CHROME = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0 Safari/537.36";
@@ -14,14 +25,21 @@ interface Visit {
   ua?: string;
   origin?: string;
   where?: { country?: string; region?: string; city?: string };
+  /** Network the visit comes from. Defaults to a home broadband provider (Eir). */
+  asn?: number;
+  /** Extra fields the badge sends: referrer, ref, automated. */
+  extra?: Record<string, unknown>;
 }
 
-async function hit({ page = "/", ip = "203.0.113.1", ua = CHROME, origin = SITE, where = {} }: Visit = {}) {
+const GOOGLE_CLOUD = 396982;
+const AMAZON = 16509;
+
+async function hit({ page = "/", ip = "203.0.113.1", ua = CHROME, origin = SITE, where = {}, asn = 5466, extra = {} }: Visit = {}) {
   const req = new Request("https://api.test/hit", {
     method: "POST",
     headers: { Origin: origin, "User-Agent": ua, "CF-Connecting-IP": ip, "Content-Type": "application/json" },
-    body: JSON.stringify({ page }),
-    cf: { country: "IE", region: "Leinster", city: "Dublin", ...where },
+    body: JSON.stringify({ page, ...extra }),
+    cf: { country: "IE", region: "Leinster", city: "Dublin", asn, ...where },
   } as RequestInit);
   return worker.fetch(req, env);
 }
@@ -39,7 +57,8 @@ async function stats() {
 }
 
 beforeEach(async () => {
-  const tables = ["visitors", "site_months", "page_visitors", "page_months", "counters"];
+  const tables = ["visitors", "site_months", "page_visitors", "page_months", "counters",
+    "source_visitors", "source_months", "bots", "bot_months", "bot_pages"];
   await env.DB.batch(tables.map((t) => env.DB.prepare(`DELETE FROM ${t}`)));
 });
 
@@ -72,9 +91,72 @@ describe("POST /hit", () => {
     expect(c.page.total).toBe(2);
   });
 
-  it("doesn't count bots, but still answers", async () => {
+  it("doesn't count bots as visitors, but still answers", async () => {
     const c = await counts({ ua: "Mozilla/5.0 (compatible; Googlebot/2.1)" });
     expect(c).toMatchObject({ site: { total: 0 }, counted: false });
+  });
+
+  it("counts automated visits apart from people", async () => {
+    await counts({ ip: "10.0.0.1", ua: "Mozilla/5.0 (compatible; Googlebot/2.1)" });
+    await counts({ ip: "10.0.0.2", extra: { automated: true } });
+    await counts({ ip: "10.0.0.3", asn: GOOGLE_CLOUD, page: "/game-plan.html" });
+    await counts({ ip: "10.0.0.4", asn: GOOGLE_CLOUD, page: "/game-plan.html" });
+    await counts({ ip: "10.0.0.4", asn: GOOGLE_CLOUD, page: "/game-plan.html" }); // same one again
+    await counts({ ip: "10.0.0.5", asn: AMAZON, extra: { referrer: "" } });
+    const person = await counts({ ip: "10.0.0.9" });
+
+    expect(person).toMatchObject({ site: { total: 1 }, page: { total: 1 }, counted: true });
+    const s = await stats();
+    expect(s.total).toBe(1);
+    expect(s.pages).toEqual([{ page: "/", visitors: 1, month: 1 }]);
+    expect(s.sources).toEqual([]); // bots don't say how people arrive
+    expect(s.bots).toEqual({
+      total: 5,
+      month: 5,
+      kinds: [
+        { kind: "Google", visitors: 2, month: 2 },
+        { kind: "Amazon", visitors: 1, month: 1 },
+        { kind: "automated", visitors: 1, month: 1 },
+        { kind: "crawler", visitors: 1, month: 1 },
+      ],
+      pages: [
+        { page: "/", visitors: 3 },
+        { page: "/game-plan.html", visitors: 2 },
+      ],
+    });
+  });
+
+  it("caps automated visits per IP too", async () => {
+    for (let i = 0; i < MAX_VISITORS_PER_IP + 3; i++) await counts({ asn: AMAZON, ua: `${CHROME} v${i}` });
+    expect((await stats()).bots.total).toBe(MAX_VISITORS_PER_IP);
+  });
+
+  it("records how people arrived", async () => {
+    await counts({ ip: "10.0.0.1", extra: { referrer: "www.google.ie" } });
+    await counts({ ip: "10.0.0.2", extra: { referrer: "t.co" } });
+    await counts({ ip: "10.0.0.3", extra: { referrer: "" } });
+    await counts({ ip: "10.0.0.4", extra: { ref: "LinkedIn", referrer: "www.linkedin.com" } });
+    await counts({ ip: "10.0.0.5" }); // older badge: sends nothing
+    await counts({ ip: "10.0.0.1", extra: { referrer: "daplein.github.io" }, page: "/game-plan.html" }); // clicked within the site
+    await counts({ ip: "10.0.0.6", extra: { referrer: "<script>" } }); // junk
+
+    expect((await stats()).sources).toEqual([
+      { source: "direct", visitors: 1, month: 1 },
+      { source: "google.com", visitors: 1, month: 1 },
+      { source: "x.com", visitors: 1, month: 1 },
+      { source: "other", visitors: 1, month: 1 },
+    ]);
+  });
+
+  it("lists unknown sites and tags only once 3 people came that way", async () => {
+    for (let i = 1; i <= 3; i++) await counts({ ip: `10.0.0.${i}`, extra: { referrer: "someones-blog.example" } });
+    for (let i = 4; i <= 5; i++) await counts({ ip: `10.0.0.${i}`, extra: { referrer: "intranet.example.com" } });
+    await counts({ ip: "10.0.0.6", extra: { ref: "secret" } });
+
+    expect((await stats()).sources).toEqual([
+      { source: "someones-blog.example", visitors: 3, month: 3 },
+      { source: "other", visitors: 3, month: 3 },
+    ]);
   });
 
   it("caps how many visitors one IP can add per month", async () => {
@@ -109,8 +191,10 @@ describe("POST /hit", () => {
   });
 
   it("never stores the raw IP", async () => {
-    await counts({ ip: "203.0.113.99" });
-    const tables = ["visitors", "site_months", "page_visitors", "page_months", "counters"];
+    await counts({ ip: "203.0.113.99", extra: { referrer: "google.com" } });
+    await counts({ ip: "203.0.113.99", asn: AMAZON });
+    const tables = ["visitors", "site_months", "page_visitors", "page_months", "counters",
+      "source_visitors", "source_months", "bots", "bot_months", "bot_pages"];
     for (const t of tables) {
       const { results } = await env.DB.prepare(`SELECT * FROM ${t}`).all();
       expect(JSON.stringify(results), t).not.toContain("203.0.113.99");
@@ -255,6 +339,35 @@ describe("helpers", () => {
     expect(isBot("")).toBe(true);
     expect(isBot("curl/8.4.0")).toBe(true);
     expect(isBot("Mozilla/5.0 (compatible; bingbot/2.0)")).toBe(true);
+  });
+
+  it("names why a visit looks automated", () => {
+    expect(botKind(CHROME, 5466, false)).toBeNull();
+    expect(botKind(CHROME, undefined, false)).toBeNull();
+    expect(botKind(CHROME, 13335, false)).toBeNull(); // Cloudflare: WARP and iCloud Private Relay users
+    expect(botKind(CHROME, 8075, false)).toBe("Microsoft");
+    expect(botKind(CHROME, 5466, true)).toBe("automated");
+    expect(botKind("curl/8.4.0", 8075, true)).toBe("crawler");
+  });
+
+  it("tidies where a visit came from", () => {
+    expect(siteOf("www.google.com")).toBe("google.com");
+    expect(siteOf("www.google.co.uk")).toBe("google.com");
+    expect(siteOf("gemini.google.com")).toBe("gemini.google.com");
+    expect(siteOf("old.reddit.com")).toBe("reddit.com");
+    expect(siteOf("l.facebook.com")).toBe("facebook.com");
+    expect(siteOf("lnkd.in")).toBe("linkedin.com");
+    expect(siteOf("com.google.android.gm")).toBe("gmail");
+    expect(siteOf("news.ycombinator.com")).toBe("news.ycombinator.com");
+    expect(siteOf("Someones-Blog.example")).toBe("someones-blog.example");
+    expect(siteOf("bad host")).toBeNull();
+    expect(siteOf("x".repeat(101))).toBeNull();
+
+    expect(sourceOf({})).toBeNull();
+    expect(sourceOf({ referrer: "" })).toBe("direct");
+    expect(sourceOf({ ref: "LinkedIn", referrer: "" })).toBe("ref:linkedin");
+    expect(sourceOf({ ref: "has spaces" })).toBeNull();
+    expect(sourceOf({ referrer: 42 })).toBeNull();
   });
 
   it("tells mobile from desktop", () => {

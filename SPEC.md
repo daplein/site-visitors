@@ -2,18 +2,19 @@
 
 A unique-visitor counter for [daplein.github.io](https://daplein.github.io), with a public stats page that shows how many people visit and where they come from.
 
-Status: **v1 live** since 27 Nov 2026.
+Status: **v1 live** since 27 Nov 2026. Sources and bots added 6 Dec 2026.
 
 ## Goals
 
 - A small badge on every page: site-wide visitor count plus this page's count, linking to the stats page.
-- A public stats page anyone can open: a world map of visitors, totals, unique visitors per month, countries, mobile vs desktop, cities, top pages.
+- A public stats page anyone can open: a world map of visitors, totals, unique visitors per month, countries, how people found the site, mobile vs desktop, cities, top pages, and the automated visits kept out of all of that.
 - Count **unique** visitors, so reloading or coming back the same month doesn't count again.
-- Keep the data to location and page. Never store a raw IP address.
+- Keep the data to location, device, page and the referring site's name. Never store a raw IP address or a full referring URL.
+- Be open: everything collected is shown on the public stats page.
 
 ## Non-goals (v1)
 
-- Referrers, browsers, screen sizes, time on page. Location and mobile-or-desktop are the only details kept.
+- Full referring URLs, search terms, browsers, screen sizes, time on page.
 - Backfilling history. Counting starts at zero on deploy.
 
 ## Architecture
@@ -69,7 +70,11 @@ See [migrations/0001_visitors.sql](migrations/0001_visitors.sql). Each table's p
 | `site_months` | month, visitor | unique visitors per month, with `device`, plus `ip` = `sha256(salt + IP)` for the per-IP cap |
 | `page_visitors` | page, visitor | unique visitors per page, all time |
 | `page_months` | page, month, visitor | unique visitors per page, per month |
-| `counters` | kind, key, period | running totals: `site`, `page`, `country`, `city`, `device` × `all` or `YYYY-MM` |
+| `source_visitors` / `source_months` | source, (month,) visitor | how each visitor arrived, all time and per month |
+| `bots` | visitor | automated visitors, with `kind` |
+| `bot_months` | month, visitor | automated visitors per month, with `kind` and the hashed `ip` for the per-IP cap |
+| `bot_pages` | page, visitor | pages automated visitors opened |
+| `counters` | kind, key, period | running totals: `site`, `page`, `country`, `city`, `device`, `source`, `bot` × `all` or `YYYY-MM`, and `bot_page` (all time only) |
 
 A hit is one batch of `INSERT … ON CONFLICT DO NOTHING`s. SQLite triggers bump `counters` only when a row is really new, so a repeat visit changes nothing and nothing can double count. Reading counts (the badge, `/stats`) only touches `counters`, which stays small (a few hundred rows). That keeps D1 reads far inside the free tier however big the visitor tables get.
 
@@ -77,15 +82,30 @@ Location comes from Cloudflare's `request.cf`, so there's no reverse IP lookup a
 
 **Device** (added in `0002_device.sql`) is `mobile` or `desktop`, worked out from the User-Agent when the visit is counted (`deviceType` in `src/lib.ts`). Phones and tablets are mobile. iPads that ask for the desktop site look like a Mac and count as desktop. Since the browser is part of the visitor hash, one person on a phone and a laptop is two visitors, one of each.
 
-Not stored: raw IP, User-Agent, cookies, referrer, timestamps of repeat visits. The Worker never logs the IP.
+**Source** (added in `0003_sources_and_bots.sql`) is how a visitor arrived, worked out by `sourceOf` / `siteOf` in `src/lib.ts`:
+- a tag from the link, `?ref=linkedin` (or `utm_source`) → `ref:linkedin`;
+- else the referring site's host, tidied: `www.google.ie` → `google.com`, `old.reddit.com` → `reddit.com`, `t.co` → `x.com`, Android app ids like `com.google.android.gm` → `gmail`;
+- else `direct` (typed, bookmarked, or an app like WhatsApp, iMessage or email that sends no referrer).
+
+The badge sends only the host (`new URL(document.referrer).hostname`), never the path or query, and sends nothing for a click from one page of the site to another. A visitor who arrives different ways over time counts once under each. Counting started at deploy; earlier visitors have no source.
+
+**Automated visits** (also `0003`) never reach the visitor tables. `botKind` in `src/lib.ts` files a hit under the first that fits:
+1. `crawler`: the User-Agent says it's a bot (`bot|crawl|spider|headless|curl|…`).
+2. `automated`: the browser reports `navigator.webdriver` (driven by a script, like Puppeteer or Selenium).
+3. A cloud network's name (`Google`, `Amazon`, `Microsoft`, `Meta`, `Hetzner`, …), from Cloudflare's `request.cf.asn`. People browse from home, mobile and office networks; a real browser on a cloud server is almost always a link preview (Slack, Teams, Discord) or a link-safety scanner. Cloudflare, Fastly and Akamai's Private Relay network aren't on the list, since iCloud Private Relay and WARP users come through them. Someone on a VPN hosted in a cloud can be filed as a bot.
+
+Automated visitors are identified the same way as people (salted hash) and get the same per-IP cap.
+
+Not stored: raw IP, User-Agent, ASN, cookies, full referring URL, timestamps of repeat visits. The Worker never logs the IP.
 
 ## Abuse guards
 
 The counts are public, so a few cheap guards:
 
 - **Origin:** `POST /hit` only accepts the site's origin (`ALLOWED_ORIGINS`).
-- **Bots:** a missing User-Agent or one matching `bot|crawl|spider|slurp|headless|preview|lighthouse|monitor|curl|wget|python|…` isn't counted. Most bots don't run JavaScript anyway.
+- **Bots:** automated visits (see above) are counted apart from people and never change the visitor numbers.
 - **Per-IP cap:** one IP can add at most **20** distinct visitors a month, so cycling User-Agents from one machine can't inflate the count. Visitors already counted from that IP keep working.
+- **Sources:** a referring host must look like a hostname (letters, digits, dots, dashes, ≤ 100 characters) and a tag like `[a-z0-9._-]{1,40}`. Anything else is ignored.
 - **Real pages only:** a page is counted only if it's already known, or if a `HEAD` request to `SITE_ORIGIN + page` succeeds. Nobody can put made-up paths on the public pages list.
 - **Strict paths:** paths must match `^/[A-Za-z0-9/._~%-]*$`, at most 200 characters, with no `//` and no `..`.
 
@@ -95,7 +115,7 @@ All responses are JSON. `POST /hit` and its CORS preflight allow only `ALLOWED_O
 
 ### `POST /hit`
 
-Body: `{ "page": "/pickleball-training.html" }`. Counts this visitor (unless a guard above says no) and returns the badge numbers:
+Body: `{ "page": "/pickleball-training.html", "referrer": "www.google.com", "automated": false }`, or `"ref": "linkedin"` instead of `referrer` for a tagged link. `referrer: ""` means direct; leaving out both means a click within the site. Counts this visitor (unless a guard above says no) and returns the badge numbers:
 
 ```json
 { "site": { "total": 1234, "month": 87 }, "page": { "total": 56, "month": 9 }, "counted": true }
@@ -120,7 +140,12 @@ Everything the stats page needs, in one call (`Cache-Control: max-age=60`):
   "sections":  [{ "section": "/wing-alert/", "visitors": 88, "month": 20,
                   "pages": [{ "page": "/wing-alert/", "visitors": 70, "month": 14 }],
                   "days":  { "visitors": 70, "month": 15, "pages": [{ "page": "/wing-alert/days/2026-11-28.html", "visitors": 30, "month": 6 }] } }],
-  "devices":   [{ "device": "mobile", "visitors": 790, "month": 61 }, { "device": "desktop", "visitors": 444, "month": 26 }]
+  "devices":   [{ "device": "mobile", "visitors": 790, "month": 61 }, { "device": "desktop", "visitors": 444, "month": 26 }],
+  "sources":   [{ "source": "direct", "visitors": 520, "month": 40 }, { "source": "google.com", "visitors": 260, "month": 22 },
+                { "source": "other", "visitors": 2, "month": 0 }],
+  "bots":      { "total": 270, "month": 81,
+                 "kinds": [{ "kind": "crawler", "visitors": 120, "month": 36 }, { "kind": "Google", "visitors": 64, "month": 20 }],
+                 "pages": [{ "page": "/", "visitors": 140 }] }
 }
 ```
 
@@ -129,6 +154,8 @@ Everything the stats page needs, in one call (`Cache-Control: max-age=60`):
 - `countries`, `cities`, `pages`: all-time distinct visitors, sorted descending. `month` is this month's count, which feeds the map's toggle.
 - `sections`: `pages` grouped so a part of the site with many pages takes one row. A section is a page's top folder (`/wing-alert/days/2026-11-28.html` → `/wing-alert/`), or the page itself at the root (`/`, `/stats.html`). Pages named after a date (`…/2026-11-28.html` or `…/2026-11-28/`) fold into `days` when a section has two or more; otherwise `days` is `null`. A section's or `days`' count is **distinct** visitors across its pages, not the sum (someone who reads five daily forecasts is one Wing Alert visitor), counted from `page_visitors` / `page_months`. Groups of one page reuse that page's counters, so only multi-page groups cost a query.
 - **City privacy:** only cities with **3 or more** visitors are listed, so "1 visitor from a small village" can't point at a person. Countries are always listed.
+- `sources`: `direct` and well-known public sites (`KNOWN_SOURCES` in `src/lib.ts`: search engines, social networks, GitHub, itch.io, Gmail, …) are always listed. Any other site or `ref:` tag is listed once **3 or more** visitors came that way; until then it's added into one `other` row, so an intranet or someone's private page can't point at a person.
+- `bots`: all-time and this month's automated visitors, by kind, and the pages they opened (all time).
 
 ## The badge (`site/visitors.js`)
 
@@ -160,10 +187,12 @@ Sections, top to bottom:
    - An **All time / This month** toggle switches the bubbles between the two numbers.
    - A **World / Europe** toggle zooms smoothly into Europe, where bubbles crowd. Bubbles and labels keep their on-screen size while the map grows, so neighbours (Ireland and the UK) spread apart. The Europe frame is computed by `build-map.mjs` (`data-europe` on the `<svg>`) with the world map's aspect ratio, so the page doesn't jump.
 3. **Countries:** flag emoji (made from the ISO code), name (from `Intl.DisplayNames`), visitor count and a bar. Shows the top 10 with a "Show all" button.
-4. **Mobile or desktop:** two split bars (all time and this month), red for mobile and charcoal for desktop, with percentages and counts.
-5. **Visitors per month:** a bar chart of the last 12 months, drawn in plain SVG, with the current month in red.
-6. **Cities** (3+ visitors) and **Pages**, side by side. Pages lists sections: a single-page section is a plain link; a bigger one shows "wing-alert · 14 pages" and opens to its pages, with dated pages folded into one "12 days" row (newest first) that opens in turn. Top 8 sections, then "Show all".
-7. **How this works:** IPs are hashed and never stored, only country, region and city are kept, there are no cookies, and the code is open.
+4. **How people found the site:** the `sources` list, with friendly names ("Hacker News · news.ycombinator.com"), "Direct", tagged links and "Other sites".
+5. **Mobile or desktop:** two split bars (all time and this month), red for mobile and charcoal for desktop, with percentages and counts.
+6. **Visitors per month:** a bar chart of the last 12 months, drawn in plain SVG, with the current month in red.
+7. **Cities** (3+ visitors) and **Pages**, side by side. Pages lists sections: a single-page section is a plain link; a bigger one shows "wing-alert · 14 pages" and opens to its pages, with dated pages folded into one "12 days" row (newest first) that opens in turn. Top 8 sections, then "Show all".
+8. **Bots and automated visits:** how many, what they were (crawler, scripted browser, which cloud) and which pages they opened.
+9. **How this works:** IPs are hashed and never stored, only country, region, city, device and the referring site's name are kept, automated visits are counted apart, there are no cookies, and the code is open.
 
 The page counts its own visit first, then loads `/stats`, so a visitor sees themselves included.
 
@@ -184,9 +213,9 @@ Opening `https://daplein.github.io/stats.html?me` sets `localStorage["site-visit
 ```
 SPEC.md, README.md
 wrangler.jsonc               Worker + D1 binding + vars
-migrations/0001_visitors.sql tables + counting triggers
+migrations/                  tables + counting triggers
 src/index.ts                 routes: /hit, /count, /stats
-src/lib.ts                   pure helpers (page paths, bots, months)
+src/lib.ts                   pure helpers (page paths, bots, sources, months)
 test/                        Vitest + @cloudflare/vitest-plugin, runs in workerd
 site/visitors.js             the badge          ┐ copied into
 site/stats.html              the stats page     │ daplein.github.io

@@ -35,4 +35,11 @@ Object.entries(pages).forEach(([p, n], i) => {
   sql.push(`INSERT INTO page_visitors ${ids(n)}, 'demo-' || (x + ${from}) FROM k;`);
   sql.push(`INSERT INTO page_months ${ids(Math.ceil(n * 0.2))}, '${thisMonth}', 'demo-' || (x + ${from}) FROM k;`);
 });
+// How people arrived, and automated visits (counters only, like countries).
+const sources = { direct: 520, "google.com": 260, "linkedin.com": 95, "x.com": 40, "news.ycombinator.com": 28, "ref:pickleball-club": 14, "itch.io": 9, "someones-blog.example": 6, "a-private-wiki.example": 2 };
+for (const [k, n] of Object.entries(sources)) if (n) { row("source", k, "all", n); row("source", k, thisMonth, Math.ceil(n * 0.2)); }
+const bots = { Google: 64, Amazon: 41, Microsoft: 33, crawler: 120, automated: 7, Meta: 5 };
+for (const [k, n] of Object.entries(bots)) { row("bot", k, "all", n); row("bot", k, thisMonth, Math.ceil(n * 0.3)); }
+const botPages = { "/": 140, "/apps/raining-bricks/": 61, "/pickleball-training.html": 38, "/wing-alert/": 22, "/apps/": 9, "/game-plan.html": 4, "/stats.html": 2 };
+for (const [k, n] of Object.entries(botPages)) row("bot_page", k, "all", n);
 console.log(sql.join("\n"));

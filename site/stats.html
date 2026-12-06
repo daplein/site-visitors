@@ -86,6 +86,9 @@ h2 { font-size: 20px; margin: 16px 0 8px; }
 .chart text.v { fill: var(--ink); font-weight: 700; }
 
 .empty { color: var(--muted); }
+.since { color: var(--muted); font-size: 14px; margin: -4px 0 6px; }
+h3 { font-size: 16px; margin: 14px 0 2px; }
+.bots .lead { margin: 0 0 4px; }
 .note { margin: 14px 0 0; padding: 12px 16px; border-radius: 14px; background: #FFF4D6; border: 2px solid #F2C230; font-size: 15px; }
 .how p { margin: 8px 0; }
 #site-visitors { text-align: center; color: var(--muted); font-size: 15px; margin: 22px 0 0; }
@@ -142,6 +145,12 @@ footer { text-align: center; color: var(--muted); font-size: 14px; margin-top: 2
     <button class="more" id="countries-more" hidden>Show all</button>
   </section>
 
+  <section id="sources-card" hidden>
+    <h2>How people found the site</h2>
+    <p class="since">Counted since December 2026. Someone who came back a different way counts under each.</p>
+    <ul class="rows" id="sources"></ul>
+  </section>
+
   <section>
     <h2>Mobile or desktop</h2>
     <div id="devices"></div>
@@ -164,10 +173,27 @@ footer { text-align: center; color: var(--muted); font-size: 14px; margin-top: 2
     </section>
   </div>
 
+  <section class="bots" id="bots-card" hidden>
+    <h2>🤖 Bots and automated visits</h2>
+    <p class="lead" id="bots-lead"></p>
+    <div class="cols">
+      <div>
+        <h3>What they were</h3>
+        <ul class="rows" id="bot-kinds"></ul>
+      </div>
+      <div>
+        <h3>Pages they opened</h3>
+        <ul class="rows" id="bot-pages"></ul>
+        <button class="more" id="bot-pages-more" hidden>Show all</button>
+      </div>
+    </div>
+  </section>
+
   <section class="how">
     <h2>How this works</h2>
     <p>Each visitor is counted once per month, and once overall. To tell visitors apart, the counter keeps a scrambled code (a salted hash) made from your IP address and browser. Your IP address itself is never stored.</p>
-    <p>Cloudflare works out your country, region and city from the connection, and your browser tells whether you're on a phone or a computer. That's all that's kept: no cookies and no tracking across sites. Cities only show here once at least 3 people have visited from them.</p>
+    <p>Cloudflare works out your country, region and city from the connection, and your browser tells whether you're on a phone or a computer. It also tells which site sent you here, but only that site's name (like google.com), never the page you were on. That's all that's kept: no cookies and no tracking across sites. Cities, and sites that aren't well known, only show here once at least 3 people came from them.</p>
+    <p>Visits that look automated aren't counted as visitors: programs that say they're bots, browsers driven by a script, and visits from cloud servers (Google, Amazon, Microsoft and the like), which are almost always link previews and safety scanners. They're counted separately, in the bots card above. Someone browsing through a VPN on a cloud server can end up there too.</p>
     <p>The code is open: <a href="https://github.com/daplein/site-visitors">github.com/daplein/site-visitors</a></p>
   </section>
 
@@ -223,6 +249,8 @@ footer { text-align: center; color: var(--muted); font-size: 14px; margin-top: 2
       "No city has 3 visitors yet.", stats.total);
     // An older Worker has no `sections`: show each page on its own.
     listSections(stats.sections ?? stats.pages.map((p) => ({ ...p, section: p.page, pages: [p], days: null })), stats.total);
+    if (stats.sources) listSources(stats.sources);
+    if (stats.bots) listBots(stats.bots, stats.months.at(-1).month);
   }
 
   // ---------- map ----------
@@ -433,6 +461,58 @@ footer { text-align: center; color: var(--muted); font-size: 14px; margin-top: 2
       more.hidden = false;
       more.textContent = `Show all ${rows.length} sections`;
       more.onclick = () => { show(rows.length); more.hidden = true; };
+    }
+  }
+
+  // ---------- where people came from ----------
+
+  const SITE_NAMES = {
+    "google.com": "Google", "bing.com": "Bing", "duckduckgo.com": "DuckDuckGo", "ecosia.org": "Ecosia",
+    "search.brave.com": "Brave Search", "yahoo.com": "Yahoo", "yandex.com": "Yandex",
+    "chatgpt.com": "ChatGPT", "perplexity.ai": "Perplexity", "claude.ai": "Claude", "gemini.google.com": "Gemini",
+    "news.ycombinator.com": "Hacker News", "reddit.com": "Reddit", "lobste.rs": "Lobsters", "producthunt.com": "Product Hunt",
+    "x.com": "X (Twitter)", "bsky.app": "Bluesky", "mastodon.social": "Mastodon", "threads.net": "Threads",
+    "facebook.com": "Facebook", "instagram.com": "Instagram", "linkedin.com": "LinkedIn", "youtube.com": "YouTube",
+    "tiktok.com": "TikTok", "github.com": "GitHub", "itch.io": "itch.io", "discord.com": "Discord", "slack.com": "Slack",
+    "teams.microsoft.com": "Microsoft Teams", "gmail": "Gmail", "outlook": "Outlook",
+  };
+
+  function sourceLabel(s) {
+    if (s === "direct") return `🔗 Direct <span class="sub">· typed, bookmarked, or an app that doesn't say</span>`;
+    if (s === "other") return `🌐 Other sites <span class="sub">· fewer than 3 visitors each</span>`;
+    if (s.startsWith("ref:")) return `🏷️ ${esc(s.slice(4))} <span class="sub">· tagged link</span>`;
+    return SITE_NAMES[s] ? `🌐 ${SITE_NAMES[s]} <span class="sub">· ${esc(s)}</span>` : `🌐 ${esc(s)}`;
+  }
+
+  function listSources(sources) {
+    $("sources-card").hidden = false;
+    const total = sources.reduce((n, s) => n + s.visitors, 0);
+    list($("sources"), sources, (s) => sourceLabel(s.source), "Nothing yet: this only started counting recently.", total);
+  }
+
+  // ---------- bots ----------
+
+  function botLabel(kind) {
+    if (kind === "crawler") return "🕷️ Said it's a bot <span class=\"sub\">· search engines, crawlers, scripts</span>";
+    if (kind === "automated") return "🤖 Browser driven by a script";
+    return `☁️ ${esc(kind)} cloud servers <span class="sub">· link previews, scanners</span>`;
+  }
+
+  function listBots(bots, month) {
+    $("bots-card").hidden = false;
+    $("bots-lead").textContent = bots.total
+      ? `${plural(bots.total, "automated visit")} so far, ${fmt.format(bots.month)} in ${monthName(month, "long")}. They're not in any of the numbers above.`
+      : "None spotted yet. They're kept out of the numbers above.";
+    list($("bot-kinds"), bots.kinds, (k) => botLabel(k.kind), "None yet.", bots.total);
+    const SHOWN = 6;
+    const label = (p) => `<a href="${esc(p.page)}">${p.page === "/" ? "Home" : esc(p.page.replace(/^\/|\/$/g, ""))}</a>`;
+    const ul = $("bot-pages");
+    list(ul, bots.pages.slice(0, SHOWN), label, "None yet.", bots.total);
+    const more = $("bot-pages-more");
+    if (bots.pages.length > SHOWN) {
+      more.hidden = false;
+      more.textContent = `Show all ${bots.pages.length} pages`;
+      more.onclick = () => { list(ul, bots.pages, label, "", bots.total); more.hidden = true; };
     }
   }
 
