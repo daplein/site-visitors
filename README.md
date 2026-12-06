@@ -3,8 +3,9 @@
 Unique-visitor counter and public stats for [daplein.github.io](https://daplein.github.io): a Cloudflare Worker, a D1 database and a few static files.
 
 - Shows a small badge on every page: "👋 1,234 visitors · 56 on this page · where from?"
-- Public stats page with a world bubble map, visitors per month, countries, cities and pages.
-- Raw IPs are never stored. Visitors are identified by a salted hash, and only country, region and city are kept. No cookies.
+- Public stats page with a world bubble map, visitors per month, countries, how people found the site, cities and pages.
+- Bots, link previews and scanners are counted separately and shown in their own card, so they don't inflate the visitor numbers.
+- Raw IPs are never stored. Visitors are identified by a salted hash, and only country, region, city, device and the referring site's name are kept. No cookies.
 
 See [SPEC.md](SPEC.md) for the design.
 
@@ -62,6 +63,8 @@ Where the badge (`<script src="/visitors.js" defer></script>`) lives on the site
 | `search/*` | none: those are crawl test fixtures |
 
 Use `data-badge="off"` on the script tag to count a page without showing the badge.
+
+To see which link brought people, add `?ref=` when you share it, e.g. `https://daplein.github.io/rune-bastion/?ref=discord`. The tag shows on the stats page once 3 people have used it.
 
 Visit `https://daplein.github.io/stats.html?me` on your own devices so you're not counted (`?me=off` undoes it).
 

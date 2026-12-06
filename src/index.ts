@@ -1,22 +1,28 @@
 // Unique-visitor counter for daplein.github.io.
 //
-//   POST /hit           {page}   count this visitor on this page, return badge numbers
+//   POST /hit           {page, referrer?, ref?, automated?}
+//                                count this visitor on this page, return badge numbers
 //   GET  /count?page=/x          badge numbers without counting (opted-out browsers)
 //   GET  /stats                  everything the public stats page shows
 //
 // A visitor is sha256(VISITOR_SALT + IP + User-Agent). The raw IP is never stored or logged.
 // Location comes from request.cf (Cloudflare's own geo data), so there's no IP lookup service.
+// Automated visits (crawlers, scripted browsers, cloud networks) are counted apart from people.
 // See SPEC.md for the design and migrations/ for the tables and counting triggers.
 
 import {
+  botKind,
   deviceType,
-  isBot,
   isDayPage,
+  KNOWN_SOURCES,
   lastMonths,
   MAX_VISITORS_PER_IP,
   MIN_CITY_VISITORS,
+  MIN_SOURCE_VISITORS,
   normalizePage,
   sectionOf,
+  siteOf,
+  sourceOf,
 } from "./lib";
 
 interface Env {
@@ -69,41 +75,49 @@ async function hit(req: Request, env: Env, origin: string | null): Promise<Respo
   } catch {
     return json({ error: "invalid json" }, 400, cors);
   }
-  const page = normalizePage((body as { page?: unknown })?.page);
+  const fields = (body ?? {}) as { page?: unknown; ref?: unknown; referrer?: unknown; automated?: unknown };
+  const page = normalizePage(fields.page);
   if (!page) return json({ error: "invalid page" }, 400, cors);
 
   const month = currentMonth();
   const ua = req.headers.get("User-Agent") ?? "";
   const ip = req.headers.get("CF-Connecting-IP");
+  const notCounted = async () => json(await readCounts(env.DB, page, month, false), 200, cors);
 
-  const countable = ip !== null && !isBot(ua) && (await pageExists(page, env));
-  if (!countable) return json(await readCounts(env.DB, page, month, false), 200, cors);
+  if (ip === null || !(await pageExists(page, env))) return notCounted();
 
   const visitor = await sha256(`${env.VISITOR_SALT}|${ip}|${ua}`);
   const ipHash = await sha256(`${env.VISITOR_SALT}|${ip}`);
+  const cf = (req.cf ?? {}) as { country?: string; region?: string; city?: string; asn?: number };
+  const now = Math.floor(Date.now() / 1000);
+  const db = env.DB;
+
+  // Automated visits go to their own tables and never reach the visitor counts.
+  const bot = botKind(ua, cf.asn, fields.automated === true);
+  if (bot) {
+    if (await overIpCap(db, "bot_months", month, ipHash, visitor)) return notCounted();
+    await db.batch([
+      db.prepare("INSERT INTO bots VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING").bind(visitor, bot, now),
+      db.prepare("INSERT INTO bot_months VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING").bind(month, visitor, ipHash, bot),
+      db.prepare("INSERT INTO bot_pages VALUES (?1, ?2) ON CONFLICT DO NOTHING").bind(page, visitor),
+    ]);
+    return notCounted();
+  }
 
   // One IP can't add more than MAX_VISITORS_PER_IP visitors a month, so rotating
   // User-Agents from one machine doesn't inflate the count.
-  const cap = await env.DB.prepare(
-    "SELECT COUNT(*) AS n, COALESCE(SUM(visitor = ?1), 0) AS mine FROM site_months WHERE month = ?2 AND ip = ?3",
-  )
-    .bind(visitor, month, ipHash)
-    .first<{ n: number; mine: number }>();
-  if (cap && cap.n >= MAX_VISITORS_PER_IP && !cap.mine) {
-    return json(await readCounts(env.DB, page, month, false), 200, cors);
-  }
+  if (await overIpCap(db, "site_months", month, ipHash, visitor)) return notCounted();
 
-  const cf = (req.cf ?? {}) as { country?: string; region?: string; city?: string };
   const country = /^[A-Z]{2}$/.test(cf.country ?? "") ? cf.country! : "XX";
   const region = cf.region || null;
   const city = cf.city || null;
-  const now = Math.floor(Date.now() / 1000);
   const device = deviceType(ua);
+  let source = sourceOf(fields);
+  if (source === siteOf(new URL(env.SITE_ORIGIN).hostname)) source = null; // a click within the site
 
   // ON CONFLICT DO NOTHING (not INSERT OR IGNORE): an OR-clause on the outer statement
   // would override the upserts inside the counting triggers.
-  const db = env.DB;
-  const [, , , , countsResult] = await db.batch([
+  const results = await db.batch([
     db
       .prepare(
         `INSERT INTO visitors (visitor, country, region, city, first_seen, device)
@@ -118,9 +132,30 @@ async function hit(req: Request, env: Env, origin: string | null): Promise<Respo
       .bind(month, visitor, ipHash, country, device),
     db.prepare("INSERT INTO page_visitors VALUES (?1, ?2) ON CONFLICT DO NOTHING").bind(page, visitor),
     db.prepare("INSERT INTO page_months VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING").bind(page, month, visitor),
+    ...(source
+      ? [
+          db.prepare("INSERT INTO source_visitors VALUES (?1, ?2) ON CONFLICT DO NOTHING").bind(source, visitor),
+          db.prepare("INSERT INTO source_months VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING").bind(source, month, visitor),
+        ]
+      : []),
     countsQuery(db, page, month),
   ]);
-  return json(toCounts(countsResult.results as CounterRow[], month, true), 200, cors);
+  return json(toCounts(results.at(-1)!.results as CounterRow[], month, true), 200, cors);
+}
+
+/** True if this IP already added MAX_VISITORS_PER_IP others to `table` this month. */
+async function overIpCap(
+  db: D1Database,
+  table: "site_months" | "bot_months",
+  month: string,
+  ipHash: string,
+  visitor: string,
+): Promise<boolean> {
+  const cap = await db
+    .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(visitor = ?1), 0) AS mine FROM ${table} WHERE month = ?2 AND ip = ?3`)
+    .bind(visitor, month, ipHash)
+    .first<{ n: number; mine: number }>();
+  return !!cap && cap.n >= MAX_VISITORS_PER_IP && !cap.mine;
 }
 
 async function count(url: URL, env: Env): Promise<Response> {
@@ -143,6 +178,9 @@ async function stats(env: Env): Promise<Response> {
   const pages = new Map<string, PageCount>();
   const devices = new Map<string, { device: string; visitors: number; month: number }>();
   const cities: { city: string; region: string | null; country: string; visitors: number }[] = [];
+  const sources = new Map<string, Tally<"source">>();
+  const botKinds = new Map<string, Tally<"kind">>();
+  const botPages: { page: string; visitors: number }[] = [];
   let total = 0;
 
   for (const r of results) {
@@ -164,6 +202,12 @@ async function stats(env: Env): Promise<Response> {
       if (r.period === "all") d.visitors = r.n;
       else if (r.period === month) d.month = r.n;
       devices.set(r.key, d);
+    } else if (r.kind === "source") {
+      tally(sources, "source", r, month);
+    } else if (r.kind === "bot") {
+      tally(botKinds, "kind", r, month);
+    } else if (r.kind === "bot_page" && r.period === "all") {
+      botPages.push({ page: r.key, visitors: r.n });
     } else if (r.kind === "city" && r.period === "all" && r.n >= MIN_CITY_VISITORS) {
       const [country, region, city] = r.key.split("|");
       cities.push({ city, region: region || null, country, visitors: r.n });
@@ -180,8 +224,42 @@ async function stats(env: Env): Promise<Response> {
     pages: pageList,
     sections: await sections(env.DB, pageList, month),
     devices: ["mobile", "desktop"].map((d) => devices.get(d) ?? { device: d, visitors: 0, month: 0 }),
+    sources: publicSources([...sources.values()]),
+    bots: {
+      total: sum([...botKinds.values()], "visitors"),
+      month: sum([...botKinds.values()], "month"),
+      kinds: [...botKinds.values()].filter((k) => k.visitors > 0).sort(ranked((k) => k.kind)),
+      pages: botPages.sort(ranked((p) => p.page)),
+    },
   };
   return json(body, 200, { ...publicCors(), "Cache-Control": "public, max-age=60" });
+}
+
+// ---------- sources and bots ----------
+
+type Tally<K extends string> = { [key in K]: string } & { visitors: number; month: number };
+
+function tally<K extends string>(map: Map<string, Tally<K>>, name: K, r: CounterRow, month: string) {
+  const t = map.get(r.key) ?? ({ [name]: r.key, visitors: 0, month: 0 } as Tally<K>);
+  if (r.period === "all") t.visitors = r.n;
+  else if (r.period === month) t.month = r.n;
+  map.set(r.key, t);
+}
+
+const sum = <T,>(rows: T[], key: keyof T) => rows.reduce((n, r) => n + (r[key] as number), 0);
+
+/**
+ * Well-known sites and 'direct' are always listed. Any other site or link tag joins
+ * them once MIN_SOURCE_VISITORS people came that way; until then it's folded into
+ * 'other', so a private link (an intranet, someone's own page) can't point at a person.
+ */
+function publicSources(all: Tally<"source">[]): Tally<"source">[] {
+  const listed = (s: Tally<"source">) =>
+    s.source === "direct" || KNOWN_SOURCES.includes(s.source) || s.visitors >= MIN_SOURCE_VISITORS;
+  const shown = all.filter((s) => s.visitors > 0 && listed(s)).sort(ranked((s) => s.source));
+  const hidden = all.filter((s) => s.visitors > 0 && !listed(s));
+  if (hidden.length) shown.push({ source: "other", visitors: sum(hidden, "visitors"), month: sum(hidden, "month") });
+  return shown;
 }
 
 // ---------- sections ----------
