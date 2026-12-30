@@ -73,7 +73,12 @@
     if (!el.id) {
       el.id = "site-visitors";
       el.style.cssText = "text-align:center;font-size:14px;color:#666;margin:18px 0 24px;";
-      (document.querySelector("main") || document.body).appendChild(el);
+      const host = document.querySelector("main") || document.body;
+      host.appendChild(el);
+      // Apps like GamePlan draw into <main> after us: stay at the bottom when they do.
+      new MutationObserver(() => {
+        if (el.parentNode === host && host.lastElementChild !== el) host.appendChild(el);
+      }).observe(host, { childList: true });
     }
     if (onStats) {
       const seen = counts.page.total;
